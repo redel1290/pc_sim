@@ -10,7 +10,7 @@
 #include <vector>
 #include <cstring>
 #include <cstdarg>
-#include <glob.h>
+#include <dirent.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -143,7 +143,7 @@ static bool py_init() {
         if (!untar(g_natdir + "/libpystdlib.so", g_home)) { LOG("cannot read libpystdlib.so"); return false; }
         FILE* m = fopen(marker.c_str(), "w"); if (m) { fputs("ok", m); fclose(m); }
     }
-    std::string pylib; { glob_t g; if (glob((g_natdir + "/libpython3*.so").c_str(), 0, nullptr, &g) == 0 && g.gl_pathc) pylib = g.gl_pathv[0]; globfree(&g); }
+    std::string pylib; { DIR* d = opendir(g_natdir.c_str()); if (d) { struct dirent* e; while ((e = readdir(d))) { std::string n = e->d_name; if (n.rfind("libpython3", 0) == 0 && n.size() > 3 && n.compare(n.size() - 3, 3, ".so") == 0) { pylib = g_natdir + "/" + n; break; } } closedir(d); } }
     if (pylib.empty()) { LOG("libpython3*.so not found in %s", g_natdir.c_str()); return false; }
     g_py = dlopen(pylib.c_str(), RTLD_NOW | RTLD_GLOBAL);
     if (!g_py) { LOG("dlopen libpython failed: %s", dlerror()); return false; }
