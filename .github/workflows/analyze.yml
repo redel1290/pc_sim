@@ -23,13 +23,17 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p work/dumper out
-          gh release download --repo Perfare/Il2CppDumper --pattern '*.zip' --dir work/dumper
-          cd work/dumper && unzip -oq *.zip && ls
-          # find the dll (release layout may differ)
-          DLL=$(find . -name Il2CppDumper.dll | head -1)
-          cd ../..
-          echo | dotnet "work/dumper/$DLL" work/arm64/lib/arm64-v8a/libil2cpp.so \
-            work/base/assets/bin/Data/Managed/Metadata/global-metadata.dat out 2>&1 | tee out/dumper.log
+          gh release list --repo Perfare/Il2CppDumper --limit 3 | tee out/dumper.log
+          gh release download --repo Perfare/Il2CppDumper --dir work/dumper 2>&1 | tee -a out/dumper.log
+          ls -la work/dumper | tee -a out/dumper.log
+          # pick a net6/net8 build, not the windows exe one
+          ZIP=$(ls work/dumper/*.zip | grep -i -E 'net(8|7|6)' | head -1)
+          echo "using $ZIP" | tee -a out/dumper.log
+          mkdir -p work/dumper/x && unzip -oq "$ZIP" -d work/dumper/x
+          DLL=$(find work/dumper/x -name Il2CppDumper.dll | head -1)
+          echo "dll=$DLL" | tee -a out/dumper.log
+          echo | dotnet "$DLL" work/arm64/lib/arm64-v8a/libil2cpp.so \
+            work/base/assets/bin/Data/Managed/Metadata/global-metadata.dat out 2>&1 | tee -a out/dumper.log
         env:
           GH_TOKEN: ${{ github.token }}
 
