@@ -1,0 +1,48 @@
+name: Stage 1 - analyze (dump classes of PC Simulator)
+on: workflow_dispatch
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract il2cpp files (arm64 only)
+        run: |
+          mkdir -p work/arm64 work/base
+          unzip -oq input/arm64.apk 'lib/arm64-v8a/*' -d work/arm64
+          unzip -oq input/base.apk 'assets/bin/Data/Managed/Metadata/global-metadata.dat' -d work/base
+          ls -la work/arm64/lib/arm64-v8a work/base/assets/bin/Data/Managed/Metadata
+
+      - name: Install apktool
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y apktool
+          apktool d -f -o work/base_decoded input/base.apk
+
+      - name: Il2CppDumper (try, log everything)
+        continue-on-error: true
+        run: |
+          mkdir -p work/dumper out
+          gh release download --repo Perfare/Il2CppDumper --pattern '*.zip' --dir work/dumper
+          cd work/dumper && unzip -oq *.zip && ls
+          # find the dll (release layout may differ)
+          DLL=$(find . -name Il2CppDumper.dll | head -1)
+          cd ../..
+          echo | dotnet "work/dumper/$DLL" work/arm64/lib/arm64-v8a/libil2cpp.so \
+            work/base/assets/bin/Data/Managed/Metadata/global-metadata.dat out 2>&1 | tee out/dumper.log
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p result
+          cp -r out result/il2cpp_dump || true
+          cp work/base_decoded/AndroidManifest.xml result/ || true
+          ls -laR result | head -100
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pcsim-dump
+          path: result/
