@@ -24,10 +24,10 @@ jobs:
         run: |
           mkdir -p work/dumper out
           gh release list --repo Perfare/Il2CppDumper --limit 3 | tee out/dumper.log
-          gh release download --repo Perfare/Il2CppDumper --dir work/dumper 2>&1 | tee -a out/dumper.log
+          gh release download --repo Perfare/Il2CppDumper --pattern '*.zip' --dir work/dumper 2>&1 | tee -a out/dumper.log
           ls -la work/dumper | tee -a out/dumper.log
           # pick a net6/net8 build, not the windows exe one
-          ZIP=$(ls work/dumper/*.zip | grep -i -E 'net(8|7|6)' | head -1)
+          ZIP=$(ls work/dumper/*.zip | grep -i -E 'net' | head -1)
           echo "using $ZIP" | tee -a out/dumper.log
           mkdir -p work/dumper/x && unzip -oq "$ZIP" -d work/dumper/x
           DLL=$(find work/dumper/x -name Il2CppDumper.dll | head -1)
