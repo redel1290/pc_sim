@@ -14,7 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
-#include "dobby.h"
+#include "And64InlineHook.hpp"
 
 #define TAG "pymod"
 static std::string g_pkg, g_files, g_home, g_natdir;
@@ -255,8 +255,9 @@ static void* worker(void*) {
     il2cpp_string_new_ = h ? (fn_string_new)dlsym(h, "il2cpp_string_new") : nullptr;
     if (!il2cpp_string_new_) { LOG("il2cpp_string_new missing"); return nullptr; }
     Terminal_WriteLine = (fn_WriteLine)(bias + RVA_Terminal_WriteLine);
-    int r1 = DobbyHook((void*)(bias + RVA_Terminal_Run), (void*)my_Run, (void**)&orig_Run);
-    int r2 = DobbyHook((void*)(bias + RVA_Terminal_RunCommand), (void*)my_RunCommand, (void**)&orig_RunCommand);
+    A64HookFunction((void*)(bias + RVA_Terminal_Run), (void*)my_Run, (void**)&orig_Run);
+    A64HookFunction((void*)(bias + RVA_Terminal_RunCommand), (void*)my_RunCommand, (void**)&orig_RunCommand);
+    int r1 = orig_Run != nullptr, r2 = orig_RunCommand != nullptr;
     LOG("hooks installed: bias=%lx run=%d runcmd=%d", (unsigned long)bias, r1, r2);
     return nullptr;
 }

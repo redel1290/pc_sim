@@ -32,24 +32,19 @@ jobs:
           mkdir x && tar xzf py.tar.gz -C x
           find x -maxdepth 3 | head -40
 
-      - name: Build Dobby (inline hook lib)
+      - name: Fetch And64InlineHook (arm64 inline hook, 2 files)
         run: |
-          git clone --depth 1 https://github.com/jmpews/Dobby work/dobby
-          cmake -S work/dobby -B work/dobby/build \
-            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
-            -DDOBBY_GENERATE_SHARED=OFF -DDOBBY_DEBUG=OFF -DANDROID_STL=c++_static
-          cmake --build work/dobby/build -j4
-          find work/dobby/build -name 'libdobby*.a'
+          for f in And64InlineHook.cpp And64InlineHook.hpp; do
+            curl -fL --retry 3 -o native/$f https://raw.githubusercontent.com/Rprop/And64InlineHook/master/$f
+          done
+          ls -la native
 
       - name: Build libpymod.so
         run: |
-          DOBBY_LIB=$(find work/dobby/build -name 'libdobby*.a' | head -1)
-          DOBBY_INC=$(dirname $(find work/dobby/include -name dobby.h | head -1))
           cmake -S native -B work/native \
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
-            -DANDROID_STL=c++_static -DDOBBY_LIB=$PWD/$DOBBY_LIB -DDOBBY_INCLUDE=$PWD/$DOBBY_INC
+            -DANDROID_STL=c++_static
           cmake --build work/native -j4
           ls -la work/native/libpymod.so
 
