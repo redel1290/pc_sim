@@ -1,0 +1,109 @@
+name: Stage 2 - build modded PC Simulator (Python in Terminal)
+on: workflow_dispatch
+
+env:
+  PY_VER: "3.14.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: sudo apt-get update -y && sudo apt-get install -y patchelf zipalign apksigner || sudo apt-get install -y patchelf
+
+      - name: Get Python for Android (arm64)
+        run: |
+          mkdir -p work/py && cd work/py
+          OK=0
+          for URL in \
+            "https://www.python.org/ftp/python/${PY_VER}/python-${PY_VER}-aarch64-linux-android.tar.gz" \
+            "https://www.python.org/ftp/python/3.14.1/python-3.14.1-aarch64-linux-android.tar.gz" \
+            "https://www.python.org/ftp/python/3.14.2/python-3.14.2-aarch64-linux-android.tar.gz"; do
+            echo "try $URL"
+            if curl -fL --retry 2 -o py.tar.gz "$URL"; then OK=1; break; fi
+          done
+          if [ "$OK" != 1 ]; then
+            echo "!! could not download Python for Android. Listing python.org for hints:"
+            curl -s https://www.python.org/ftp/python/3.14.0/ | grep -i android || true
+            exit 1
+          fi
+          mkdir x && tar xzf py.tar.gz -C x
+          find x -maxdepth 3 | head -40
+
+      - name: Build Dobby (inline hook lib)
+        run: |
+          git clone --depth 1 https://github.com/jmpews/Dobby work/dobby
+          cmake -S work/dobby -B work/dobby/build \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
+            -DDOBBY_GENERATE_SHARED=OFF -DDOBBY_DEBUG=OFF -DANDROID_STL=c++_static
+          cmake --build work/dobby/build -j4
+          find work/dobby/build -name 'libdobby*.a'
+
+      - name: Build libpymod.so
+        run: |
+          DOBBY_LIB=$(find work/dobby/build -name 'libdobby*.a' | head -1)
+          DOBBY_INC=$(dirname $(find work/dobby/include -name dobby.h | head -1))
+          cmake -S native -B work/native \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_BUILD_TYPE=Release \
+            -DANDROID_STL=c++_static -DDOBBY_LIB=$PWD/$DOBBY_LIB -DDOBBY_INCLUDE=$PWD/$DOBBY_INC
+          cmake --build work/native -j4
+          ls -la work/native/libpymod.so
+
+      - name: Patch libmain.so (make it load libpymod.so)
+        run: |
+          mkdir -p work/arm && unzip -oq input/arm64.apk 'lib/arm64-v8a/libmain.so' -d work/arm
+          cp work/arm/lib/arm64-v8a/libmain.so work/libmain_patched.so
+          patchelf --add-needed libpymod.so work/libmain_patched.so
+          readelf -d work/libmain_patched.so | grep NEEDED
+
+      - name: Repack splits
+        run: |
+          python3 tools/repack.py input/base.apk input/arm64.apk work/py/x work/native/libpymod.so work/libmain_patched.so work/out
+
+      - name: Keystore
+        run: |
+          mkdir -p keystore
+          if [ ! -f keystore/pcsim.jks ]; then
+            keytool -genkeypair -keystore keystore/pcsim.jks -storepass pcsim123 -keypass pcsim123 \
+              -alias pcsim -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=pcsim"
+            echo "NEW keystore generated - commit keystore/pcsim.jks to keep the same signature next time"
+          fi
+
+      - name: Align + sign
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          mkdir -p dist
+          for n in base arm64; do
+            $BT/zipalign -p -f 4 work/out/${n}_unsigned.apk work/out/${n}_aligned.apk
+          done
+          $BT/apksigner sign --ks keystore/pcsim.jks --ks-pass pass:pcsim123 --key-pass pass:pcsim123 \
+            --out dist/com.Yiming.PC.apk work/out/base_aligned.apk
+          $BT/apksigner sign --ks keystore/pcsim.jks --ks-pass pass:pcsim123 --key-pass pass:pcsim123 \
+            --out dist/config.arm64_v8a.apk work/out/arm64_aligned.apk
+          $BT/apksigner verify --print-certs dist/com.Yiming.PC.apk | head -3
+          $BT/apksigner verify --print-certs dist/config.arm64_v8a.apk | head -3
+
+      - name: Make XAPK
+        run: |
+          unzip -oq input/xapk_manifest.zip -d work/m
+          python3 - <<'PY'
+          import json
+          m=json.load(open('work/m/manifest.json'))
+          m['name']='PC Simulator (Python)'
+          json.dump(m,open('dist/manifest.json','w'))
+          PY
+          cp work/m/icon.png dist/icon.png
+          cd dist && zip -q ../PC_Simulator_Python.xapk com.Yiming.PC.apk config.arm64_v8a.apk manifest.json icon.png && cd ..
+          cp keystore/pcsim.jks dist/ ; ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pcsim-python-build
+          path: |
+            PC_Simulator_Python.xapk
+            dist/

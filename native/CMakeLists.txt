@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.18)
+project(pymod CXX)
+set(CMAKE_CXX_STANDARD 17)
+add_library(pymod SHARED pymod.cpp)
+target_include_directories(pymod PRIVATE ${DOBBY_INCLUDE})
+target_link_libraries(pymod PRIVATE ${DOBBY_LIB} log dl)
