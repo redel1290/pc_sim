@@ -17,7 +17,15 @@
 #include "And64InlineHook.hpp"
 
 #define TAG "pymod"
-static std::string g_pkg, g_files, g_home, g_natdir;
+// function-local statics: plain globals got re-initialised (emptied) after our constructor ran
+static std::string& S_pkg()    { static std::string s; return s; }
+static std::string& S_files()  { static std::string s; return s; }
+static std::string& S_home()   { static std::string s; return s; }
+static std::string& S_natdir() { static std::string s; return s; }
+#define g_pkg S_pkg()
+#define g_files S_files()
+#define g_home S_home()
+#define g_natdir S_natdir()
 static void LOG(const char* fmt, ...) {
     char b[2048]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
     __android_log_print(ANDROID_LOG_INFO, TAG, "%s", b);
@@ -28,12 +36,15 @@ static void LOG(const char* fmt, ...) {
 static const uintptr_t RVA_Terminal_Run        = 0x1018DB0; // IEnumerator Run(string)
 static const uintptr_t RVA_Terminal_RunCommand = 0x1018E6C; // IEnumerator RunCommand(string)
 static const uintptr_t RVA_Terminal_WriteLine  = 0x1018CC8; // void WriteLine(string)
+static const uintptr_t RVA_Storage_Write       = 0x10085D8; // File Write(string path, string content)
 // ---- field offsets ----
 static const int OFF_App_system        = 0x58;  // App.system
 static const int OFF_CS_AllStorage     = 0x38;  // ComputerSystem.<AllStorage>
 static const int OFF_Storage_files     = 0x98;  // Storage.files
 static const int OFF_File_path         = 0x10;
 static const int OFF_File_content      = 0x18;
+static const int OFF_File_hidden       = 0x20;
+static const int OFF_Storage_name      = 0x88;
 
 typedef void* (*fn_string_new)(const char*);
 static fn_string_new il2cpp_string_new_;
@@ -41,6 +52,8 @@ typedef void  (*fn_WriteLine)(void*, void*, void*);
 static fn_WriteLine Terminal_WriteLine;
 typedef void* (*fn_Run)(void*, void*, void*);
 static fn_Run orig_Run, orig_RunCommand;
+typedef void* (*fn_SWrite)(void*, void*, void*, void*);
+static fn_SWrite Storage_Write;
 
 // ---- il2cpp helpers ----
 static std::string s2u8(void* s) {
@@ -173,24 +186,46 @@ static std::string py_exec(const std::vector<std::string>& argv, const std::stri
 // ---- virtual FS lookup ----
 static std::string lower(std::string s) { for (auto& c : s) c = tolower((unsigned char)c); return s; }
 static std::string base(const std::string& p) { size_t i = p.find_last_of("/\\"); return i == std::string::npos ? p : p.substr(i + 1); }
-static bool find_vfile(void* term, const std::string& name, std::string& content) {
+static void* find_file(void* term, const std::string& name, void** stOut) {
     void* sys = rd(term, OFF_App_system); void* all = rd(sys, OFF_CS_AllStorage);
-    int ns = list_size(all); if (ns < 0 || ns > 64) return false;
+    int ns = list_size(all); if (ns < 0 || ns > 64) return nullptr;
     std::string ln = lower(name), lb = lower(base(name));
-    void* best = nullptr;
+    void* best = nullptr; void* bestSt = nullptr;
     for (int i = 0; i < ns; i++) {
         void* st = list_at(all, i); void* fl = rd(st, OFF_Storage_files); int nf = list_size(fl);
         if (nf < 0 || nf > 100000) continue;
         for (int j = 0; j < nf; j++) {
             void* f = list_at(fl, j); if (!f) continue;
             std::string p = lower(s2u8(rd(f, OFF_File_path)));
-            if (p == ln) { best = f; goto found; }
-            if (!best && lower(base(p)) == lb) best = f;
+            if (p == ln) { if (stOut) *stOut = st; return f; }
+            if (!best && lower(base(p)) == lb) { best = f; bestSt = st; }
         }
     }
-found:
-    if (!best) return false;
-    content = s2u8(rd(best, OFF_File_content)); return true;
+    if (stOut) *stOut = bestSt;
+    return best;
+}
+static bool find_vfile(void* term, const std::string& name, std::string& content) {
+    void* f = find_file(term, name, nullptr); if (!f) return false;
+    content = s2u8(rd(f, OFF_File_content)); return true;
+}
+static void* default_storage(void* term) {
+    void* sys = rd(term, OFF_App_system); void* all = rd(sys, OFF_CS_AllStorage);
+    int ns = list_size(all); if (ns < 0 || ns > 64) return nullptr;
+    for (int i = 0; i < ns; i++) { void* st = list_at(all, i); if (st && rd(st, OFF_Storage_files)) return st; }
+    return nullptr;
+}
+static bool vwrite(void* term, const std::string& path, const std::string& content) {
+    void* st = nullptr; find_file(term, path, &st);
+    if (!st) st = default_storage(term);
+    if (!st || !Storage_Write) return false;
+    Storage_Write(st, il2cpp_string_new_(path.c_str()), il2cpp_string_new_(content.c_str()), nullptr);
+    return true;
+}
+static std::string unescape(const std::string& in) {
+    std::string o; for (size_t i = 0; i < in.size(); i++) {
+        if (in[i] == '\\' && i + 1 < in.size()) { char c = in[i + 1]; if (c == 'n') { o += '\n'; i++; continue; } if (c == 't') { o += '\t'; i++; continue; } if (c == '\\') { o += '\\'; i++; continue; } }
+        o += in[i]; }
+    return o;
 }
 
 static std::vector<std::string> split_ws(const std::string& s) {
@@ -208,8 +243,57 @@ static std::vector<std::string> split_ws(const std::string& s) {
 static bool handle(void* term, const std::string& line) {
     std::string t = line; while (!t.empty() && (t[0] == ' ' || t[0] == '\t')) t.erase(0, 1);
     size_t sp = t.find_first_of(" \t"); std::string cmd = lower(t.substr(0, sp));
-    if (cmd != "python" && cmd != "py" && cmd != "python3") return false;
     std::string rest = sp == std::string::npos ? "" : t.substr(sp + 1);
+    while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+    if (cmd == "pyhelp") {
+        say(term, "pymod commands:");
+        say(term, " python <file> [args]   run a file (virtual FS or real path)");
+        say(term, " python -c \"code\"       run one-liner");
+        say(term, " ls                     list files    |  ls -a  show hidden");
+        say(term, " cat <file>             print file");
+        say(term, " touch <file>           create empty file");
+        say(term, " write <file> <text>    write text (\\n = new line)");
+        say(term, " append <file> <text>   append text line");
+        say(term, " pylog                  show pymod.log");
+        say(term, "Edit big files with the TextEditor app.");
+        return true;
+    }
+    if (cmd == "pylog") {
+        FILE* f = fopen((g_files + "/pymod.log").c_str(), "r"); if (!f) { say(term, "no log"); return true; }
+        std::vector<std::string> L; char b[1024]; while (fgets(b, sizeof b, f)) { std::string l = b; while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back(); L.push_back(l); }
+        fclose(f); for (size_t i = L.size() > 25 ? L.size() - 25 : 0; i < L.size(); i++) say(term, L[i]); return true;
+    }
+    if (cmd == "ls" || cmd == "dir") {
+        bool all = rest.find("-a") != std::string::npos; int total = 0;
+        void* sys = rd(term, OFF_App_system); void* al = rd(sys, OFF_CS_AllStorage); int ns = list_size(al);
+        if (ns < 0 || ns > 64) { say(term, "ls: no storage"); return true; }
+        for (int i = 0; i < ns; i++) {
+            void* st = list_at(al, i); void* fl = rd(st, OFF_Storage_files); int nf = list_size(fl); if (nf < 0 || nf > 100000) continue;
+            say(term, "[" + s2u8(rd(st, OFF_Storage_name)) + "]");
+            for (int j = 0; j < nf; j++) { void* f = list_at(fl, j); if (!f) continue;
+                if (*((char*)f + OFF_File_hidden) && !all) continue;
+                say(term, "  " + s2u8(rd(f, OFF_File_path)) + "  (" + std::to_string(s2u8(rd(f, OFF_File_content)).size()) + " B)"); total++; }
+        }
+        if (!total) say(term, "(no files)"); return true;
+    }
+    if (cmd == "cat" || cmd == "type") {
+        if (rest.empty()) { say(term, "usage: cat <file>"); return true; }
+        std::string c; if (!find_vfile(term, rest, c)) { say(term, "cat: " + rest + ": no such file"); return true; }
+        size_t p = 0; while (p <= c.size()) { size_t e = c.find('\n', p); if (e == std::string::npos) { if (p < c.size()) say(term, c.substr(p)); break; } say(term, c.substr(p, e - p)); p = e + 1; }
+        return true;
+    }
+    if (cmd == "touch") {
+        if (rest.empty()) { say(term, "usage: touch <file>"); return true; }
+        if (find_file(term, rest, nullptr)) return true;
+        say(term, vwrite(term, rest, "") ? "created " + rest : "touch: failed"); return true;
+    }
+    if (cmd == "write" || cmd == "append") {
+        size_t q = rest.find(' '); std::string fn = rest.substr(0, q), txt = q == std::string::npos ? "" : unescape(rest.substr(q + 1));
+        if (fn.empty()) { say(term, "usage: " + cmd + " <file> <text>"); return true; }
+        if (cmd == "append") { std::string old; if (find_vfile(term, fn, old)) { if (!old.empty() && old.back() != '\n') old += "\n"; txt = old + txt; } }
+        say(term, vwrite(term, fn, txt) ? "ok" : cmd + ": failed"); return true;
+    }
+    if (cmd != "python" && cmd != "py" && cmd != "python3") return false;
     LOG("cmd: %s", line.c_str());
     if (!py_init()) { say(term, "python: runtime failed to start. See " + g_files + "/pymod.log"); return true; }
     std::string code, name; std::vector<std::string> av;
@@ -255,6 +339,7 @@ static void* worker(void*) {
     il2cpp_string_new_ = h ? (fn_string_new)dlsym(h, "il2cpp_string_new") : nullptr;
     if (!il2cpp_string_new_) { LOG("il2cpp_string_new missing"); return nullptr; }
     Terminal_WriteLine = (fn_WriteLine)(bias + RVA_Terminal_WriteLine);
+    Storage_Write = (fn_SWrite)(bias + RVA_Storage_Write);
     A64HookFunction((void*)(bias + RVA_Terminal_Run), (void*)my_Run, (void**)&orig_Run);
     A64HookFunction((void*)(bias + RVA_Terminal_RunCommand), (void*)my_RunCommand, (void**)&orig_RunCommand);
     int r1 = orig_Run != nullptr, r2 = orig_RunCommand != nullptr;
