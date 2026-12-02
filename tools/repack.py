@@ -8,9 +8,11 @@ base_apk, arm_apk, pyprefix, libpymod, libmain, outdir = sys.argv[1:7]
 os.makedirs(outdir, exist_ok=True)
 
 # --- locate python pieces
-libpy = glob.glob(os.path.join(pyprefix, '**', 'libpython3*.so'), recursive=True)
-assert libpy, 'libpython3*.so not found in python tarball'
-libpy = libpy[0]
+cands = glob.glob(os.path.join(pyprefix, '**', 'libpython3*.so'), recursive=True)
+print('libpython candidates:', cands)
+libpy = [c for c in cands if re.search(r'libpython3\.\d+\.so$', os.path.basename(c))]
+assert libpy, 'versioned libpython3.NN.so not found in python tarball'
+libpy = os.path.realpath(libpy[0]) if False else libpy[0]
 stdlib = [d for d in glob.glob(os.path.join(pyprefix, '**', 'lib', 'python3.*'), recursive=True) if os.path.isdir(d)]
 stdlib = sorted(stdlib, key=len)[0]
 pyver = os.path.basename(stdlib)  # python3.14
