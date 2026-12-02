@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <pthread.h>
 #include <string>
+#include <algorithm>
 #include <vector>
 #include <cstring>
 #include <cstdarg>
@@ -183,43 +184,71 @@ static std::string py_exec(const std::vector<std::string>& argv, const std::stri
     const char* s = PyUnicode_AsUTF8_(r); std::string out = s ? s : ""; Py_DecRef_(r); return out;
 }
 
-// ---- virtual FS lookup ----
+// ---- virtual FS (tree derived from File.path, "/" separated, no leading slash) ----
 static std::string lower(std::string s) { for (auto& c : s) c = tolower((unsigned char)c); return s; }
 static std::string base(const std::string& p) { size_t i = p.find_last_of("/\\"); return i == std::string::npos ? p : p.substr(i + 1); }
-static void* find_file(void* term, const std::string& name, void** stOut) {
-    void* sys = rd(term, OFF_App_system); void* all = rd(sys, OFF_CS_AllStorage);
-    int ns = list_size(all); if (ns < 0 || ns > 64) return nullptr;
-    std::string ln = lower(name), lb = lower(base(name));
-    void* best = nullptr; void* bestSt = nullptr;
+static std::string dirname_(const std::string& p) { size_t i = p.find_last_of('/'); return i == std::string::npos ? "" : p.substr(0, i); }
+static std::string g_cwd;  // "" = root
+static std::string g_override;  // replacement command when pass-through is wanted
+
+struct Ent { void* st; void* file; std::string path; bool hidden; };
+static std::string normpath(const std::string& in) {
+    std::vector<std::string> parts; std::string cur;
+    std::string x = in; for (auto& c : x) if (c == '\\') c = '/';
+    x += '/';
+    for (char c : x) { if (c == '/') { if (cur == "..") { if (!parts.empty()) parts.pop_back(); } else if (!cur.empty() && cur != ".") parts.push_back(cur); cur.clear(); } else cur += c; }
+    std::string o; for (size_t i = 0; i < parts.size(); i++) { if (i) o += '/'; o += parts[i]; } return o;
+}
+static std::string resolve(const std::string& arg) {
+    if (arg.empty()) return g_cwd;
+    if (arg[0] == '/' || arg[0] == '\\') return normpath(arg);
+    if (arg == "~") return "";
+    return normpath(g_cwd.empty() ? arg : g_cwd + "/" + arg);
+}
+static void* sys_all(void* term) { return rd(rd(term, OFF_App_system), OFF_CS_AllStorage); }
+static std::vector<Ent> collect(void* term) {
+    std::vector<Ent> v; void* all = sys_all(term); int ns = list_size(all); if (ns < 0 || ns > 64) return v;
     for (int i = 0; i < ns; i++) {
-        void* st = list_at(all, i); void* fl = rd(st, OFF_Storage_files); int nf = list_size(fl);
-        if (nf < 0 || nf > 100000) continue;
-        for (int j = 0; j < nf; j++) {
-            void* f = list_at(fl, j); if (!f) continue;
-            std::string p = lower(s2u8(rd(f, OFF_File_path)));
-            if (p == ln) { if (stOut) *stOut = st; return f; }
-            if (!best && lower(base(p)) == lb) { best = f; bestSt = st; }
-        }
+        void* st = list_at(all, i); void* fl = rd(st, OFF_Storage_files); int nf = list_size(fl); if (nf < 0 || nf > 100000) continue;
+        for (int j = 0; j < nf; j++) { void* f = list_at(fl, j); if (!f) continue;
+            v.push_back({ st, f, normpath(s2u8(rd(f, OFF_File_path))), *((char*)f + OFF_File_hidden) != 0 }); }
     }
-    if (stOut) *stOut = bestSt;
-    return best;
+    return v;
 }
-static bool find_vfile(void* term, const std::string& name, std::string& content) {
-    void* f = find_file(term, name, nullptr); if (!f) return false;
-    content = s2u8(rd(f, OFF_File_content)); return true;
+static Ent* find_ent(std::vector<Ent>& v, const std::string& p) { std::string lp = lower(p); for (auto& e : v) if (lower(e.path) == lp) return &e; return nullptr; }
+static bool is_dir(std::vector<Ent>& v, const std::string& p) {
+    if (p.empty()) return true; std::string pre = lower(p) + "/";
+    for (auto& e : v) if (lower(e.path).compare(0, pre.size(), pre) == 0) return true; return false;
 }
-static void* default_storage(void* term) {
-    void* sys = rd(term, OFF_App_system); void* all = rd(sys, OFF_CS_AllStorage);
-    int ns = list_size(all); if (ns < 0 || ns > 64) return nullptr;
+static bool under(const std::string& path, const std::string& dir) { std::string pre = lower(dir) + "/"; return lower(path).compare(0, pre.size(), pre) == 0; }
+static void* default_storage(void* term, const std::string& near_dir) {
+    auto v = collect(term);
+    for (auto& e : v) if (dirname_(e.path) == near_dir) return e.st;           // same folder
+    for (auto& e : v) if (!near_dir.empty() && under(e.path, near_dir)) return e.st;
+    void* all = sys_all(term); int ns = list_size(all);
     for (int i = 0; i < ns; i++) { void* st = list_at(all, i); if (st && rd(st, OFF_Storage_files)) return st; }
     return nullptr;
 }
-static bool vwrite(void* term, const std::string& path, const std::string& content) {
-    void* st = nullptr; find_file(term, path, &st);
-    if (!st) st = default_storage(term);
-    if (!st || !Storage_Write) return false;
-    Storage_Write(st, il2cpp_string_new_(path.c_str()), il2cpp_string_new_(content.c_str()), nullptr);
-    return true;
+static void* vwrite(void* term, const std::string& path, const std::string& content, bool hide = false) {
+    auto v = collect(term); Ent* e = find_ent(v, path);
+    void* st = e ? e->st : default_storage(term, dirname_(path));
+    if (!st || !Storage_Write) return nullptr;
+    void* f = Storage_Write(st, il2cpp_string_new_(path.c_str()), il2cpp_string_new_(content.c_str()), nullptr);
+    if (f && hide) *((char*)f + OFF_File_hidden) = 1;
+    return f;
+}
+static bool list_remove(void* st, void* file) {
+    void* l = rd(st, OFF_Storage_files); int n = list_size(l); void** items = (void**)((char*)rd(l, 0x10) + 0x20);
+    for (int i = 0; i < n; i++) if (items[i] == file) {
+        for (int j = i; j + 1 < n; j++) items[j] = items[j + 1]; items[n - 1] = nullptr;
+        *(int*)((char*)l + 0x18) = n - 1; (*(int*)((char*)l + 0x1C))++; return true; }
+    return false;
+}
+static std::string vread(void* f) { return s2u8(rd(f, OFF_File_content)); }
+static bool find_vfile(void* term, const std::string& name, std::string& content) {
+    auto v = collect(term); Ent* e = find_ent(v, resolve(name));
+    if (!e) { std::string lb = lower(base(name)); for (auto& x : v) if (lower(base(x.path)) == lb) { e = &x; break; } }
+    if (!e) return false; content = vread(e->file); return true;
 }
 static std::string unescape(const std::string& in) {
     std::string o; for (size_t i = 0; i < in.size(); i++) {
@@ -227,83 +256,183 @@ static std::string unescape(const std::string& in) {
         o += in[i]; }
     return o;
 }
-
 static std::vector<std::string> split_ws(const std::string& s) {
-    std::vector<std::string> v; std::string cur; bool q = false; char qc = 0;
+    std::vector<std::string> v; std::string cur; bool q = false; char qc = 0, had = 0;
     for (char c : s) {
         if (q) { if (c == qc) q = false; else cur += c; }
-        else if (c == '"' || c == '\'') { q = true; qc = c; }
-        else if (c == ' ' || c == '\t') { if (!cur.empty()) { v.push_back(cur); cur.clear(); } }
+        else if (c == '"' || c == '\'') { q = true; qc = c; had = 1; }
+        else if (c == ' ' || c == '\t') { if (!cur.empty() || had) { v.push_back(cur); cur.clear(); had = 0; } }
         else cur += c;
     }
-    if (!cur.empty()) v.push_back(cur); return v;
+    if (!cur.empty() || had) v.push_back(cur); return v;
+}
+static void say_lines(void* term, const std::string& c) {
+    size_t p = 0; while (p <= c.size()) { size_t e = c.find('\n', p); if (e == std::string::npos) { if (p < c.size()) say(term, c.substr(p)); break; } say(term, c.substr(p, e - p)); p = e + 1; }
+}
+static std::string cwd_str() { return "/" + g_cwd; }
+
+static void cmd_help(void* term) {
+    say(term, "=== PCOS shell (pymod) ===");
+    say(term, "Navigation:  pwd | cd <dir> | cd .. | cd / | ls [-a] [dir] | tree [dir]");
+    say(term, "Files:       cat <f> | touch <f> | mkdir <d> | rmdir <d> | rm [-r] <p>");
+    say(term, "             cp [-r] <a> <b> | mv <a> <b> | echo <txt> > <f> (>> append)");
+    say(term, "             write <f> <txt> | append <f> <txt>   (\\n = new line)");
+    say(term, "Python:      python <file.py> [args] | python -c \"code\" | pylog");
+    say(term, "Other:       help | help game (original game commands) | clear");
+    say(term, "Paths: relative or absolute (/System/..). Use ~ or / for root.");
 }
 
 // returns true if handled
 static bool handle(void* term, const std::string& line) {
     std::string t = line; while (!t.empty() && (t[0] == ' ' || t[0] == '\t')) t.erase(0, 1);
+    if (t.empty()) return false;
     size_t sp = t.find_first_of(" \t"); std::string cmd = lower(t.substr(0, sp));
     std::string rest = sp == std::string::npos ? "" : t.substr(sp + 1);
     while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
-    if (cmd == "pyhelp") {
-        say(term, "pymod commands:");
-        say(term, " python <file> [args]   run a file (virtual FS or real path)");
-        say(term, " python -c \"code\"       run one-liner");
-        say(term, " ls                     list files    |  ls -a  show hidden");
-        say(term, " cat <file>             print file");
-        say(term, " touch <file>           create empty file");
-        say(term, " write <file> <text>    write text (\\n = new line)");
-        say(term, " append <file> <text>   append text line");
-        say(term, " pylog                  show pymod.log");
-        say(term, "Edit big files with the TextEditor app.");
-        return true;
+    auto A = split_ws(rest);
+    static const char* mine[] = { "help","pyhelp","pwd","cd","ls","dir","tree","cat","type","touch","mkdir","rmdir","rm","cp","mv","echo","write","append","pylog","python","py","python3", nullptr };
+    bool known = false; for (int i = 0; mine[i]; i++) if (cmd == mine[i]) known = true;
+    if (!known) return false;
+    LOG("cmd: %s", line.c_str());
+
+    if (cmd == "help" || cmd == "pyhelp") {
+        if (!A.empty() && lower(A[0]) == "game") { g_override = "help"; return false; }   // original game help
+        cmd_help(term); return true;
     }
+    if (cmd == "pwd") { say(term, cwd_str()); return true; }
     if (cmd == "pylog") {
         FILE* f = fopen((g_files + "/pymod.log").c_str(), "r"); if (!f) { say(term, "no log"); return true; }
         std::vector<std::string> L; char b[1024]; while (fgets(b, sizeof b, f)) { std::string l = b; while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back(); L.push_back(l); }
         fclose(f); for (size_t i = L.size() > 25 ? L.size() - 25 : 0; i < L.size(); i++) say(term, L[i]); return true;
     }
-    if (cmd == "ls" || cmd == "dir") {
-        bool all = rest.find("-a") != std::string::npos; int total = 0;
-        void* sys = rd(term, OFF_App_system); void* al = rd(sys, OFF_CS_AllStorage); int ns = list_size(al);
-        if (ns < 0 || ns > 64) { say(term, "ls: no storage"); return true; }
-        for (int i = 0; i < ns; i++) {
-            void* st = list_at(al, i); void* fl = rd(st, OFF_Storage_files); int nf = list_size(fl); if (nf < 0 || nf > 100000) continue;
-            say(term, "[" + s2u8(rd(st, OFF_Storage_name)) + "]");
-            for (int j = 0; j < nf; j++) { void* f = list_at(fl, j); if (!f) continue;
-                if (*((char*)f + OFF_File_hidden) && !all) continue;
-                say(term, "  " + s2u8(rd(f, OFF_File_path)) + "  (" + std::to_string(s2u8(rd(f, OFF_File_content)).size()) + " B)"); total++; }
-        }
-        if (!total) say(term, "(no files)"); return true;
-    }
-    if (cmd == "cat" || cmd == "type") {
-        if (rest.empty()) { say(term, "usage: cat <file>"); return true; }
-        std::string c; if (!find_vfile(term, rest, c)) { say(term, "cat: " + rest + ": no such file"); return true; }
-        size_t p = 0; while (p <= c.size()) { size_t e = c.find('\n', p); if (e == std::string::npos) { if (p < c.size()) say(term, c.substr(p)); break; } say(term, c.substr(p, e - p)); p = e + 1; }
+    if (cmd == "cd") {
+        std::string target = A.empty() ? "" : resolve(A[0]); auto v = collect(term);
+        if (is_dir(v, target)) { g_cwd = target; say(term, cwd_str()); } else say(term, "cd: " + (A.empty() ? "" : A[0]) + ": no such directory");
         return true;
     }
+    if (cmd == "ls" || cmd == "dir") {
+        bool all = false; std::string arg; for (auto& a : A) { if (a == "-a" || a == "-la" || a == "-al") all = true; else arg = a; }
+        std::string d = resolve(arg); auto v = collect(term);
+        Ent* single = find_ent(v, d);
+        if (single) { say(term, single->path + "  (" + std::to_string(vread(single->file).size()) + " B)"); return true; }
+        if (!is_dir(v, d)) { say(term, "ls: " + arg + ": no such file or directory"); return true; }
+        std::vector<std::string> dirs, files; std::string pre = d.empty() ? "" : d + "/";
+        for (auto& e : v) {
+            if (!under(e.path, d) && !d.empty()) continue;
+            std::string r = e.path.substr(d.empty() ? 0 : pre.size()); if (r.empty()) continue;
+            size_t sl = r.find('/');
+            if (sl != std::string::npos) { std::string n = r.substr(0, sl) + "/"; bool dup = false; for (auto& x : dirs) if (x == n) dup = true; if (!dup) dirs.push_back(n); }
+            else { if ((e.hidden || r == ".keep") && !all) continue; files.push_back(r + "  (" + std::to_string(vread(e.file).size()) + " B)"); }
+        }
+        std::sort(dirs.begin(), dirs.end()); std::sort(files.begin(), files.end());
+        for (auto& x : dirs) say(term, x); for (auto& x : files) say(term, x);
+        if (dirs.empty() && files.empty()) say(term, "(empty)"); return true;
+    }
+    if (cmd == "tree") {
+        std::string d = resolve(A.empty() ? "" : A[0]); auto v = collect(term);
+        if (!is_dir(v, d)) { say(term, "tree: no such directory"); return true; }
+        std::vector<std::string> ent; std::string pre = d.empty() ? "" : d + "/";
+        for (auto& e : v) { if (!d.empty() && !under(e.path, d)) continue; if (e.hidden && base(e.path) != ".keep") continue;
+            std::string r = e.path.substr(pre.size()); size_t p = 0; std::string acc;
+            while (true) { size_t sl = r.find('/', p); std::string part = r.substr(p, sl == std::string::npos ? std::string::npos : sl - p); acc += (acc.empty() ? "" : "/") + part;
+                bool isdir = sl != std::string::npos; if (part != ".keep") ent.push_back(acc + (isdir ? "/" : "")); if (!isdir) break; p = sl + 1; } }
+        std::sort(ent.begin(), ent.end()); ent.erase(std::unique(ent.begin(), ent.end()), ent.end());
+        say(term, cwd_str() == "/" && d.empty() ? "/" : "/" + d);
+        for (auto& x : ent) { int depth = 0; for (char c : x.substr(0, x.size() - 1)) if (c == '/') depth++;
+            std::string nm = x.back() == '/' ? base(x.substr(0, x.size() - 1)) + "/" : base(x); say(term, std::string(depth * 2 + 2, ' ') + nm); }
+        if (ent.empty()) say(term, "  (empty)"); return true;
+    }
+    if (cmd == "cat" || cmd == "type") {
+        if (A.empty()) { say(term, "usage: cat <file>"); return true; }
+        std::string c; if (!find_vfile(term, A[0], c)) { say(term, "cat: " + A[0] + ": no such file"); return true; }
+        say_lines(term, c); return true;
+    }
     if (cmd == "touch") {
-        if (rest.empty()) { say(term, "usage: touch <file>"); return true; }
-        if (find_file(term, rest, nullptr)) return true;
-        say(term, vwrite(term, rest, "") ? "created " + rest : "touch: failed"); return true;
+        if (A.empty()) { say(term, "usage: touch <file>"); return true; }
+        for (auto& a : A) { std::string p = resolve(a); auto v = collect(term); if (find_ent(v, p)) continue; if (is_dir(v, p)) { say(term, "touch: " + a + ": is a directory"); continue; } if (!vwrite(term, p, "")) say(term, "touch: failed"); }
+        return true;
     }
-    if (cmd == "write" || cmd == "append") {
-        size_t q = rest.find(' '); std::string fn = rest.substr(0, q), txt = q == std::string::npos ? "" : unescape(rest.substr(q + 1));
-        if (fn.empty()) { say(term, "usage: " + cmd + " <file> <text>"); return true; }
-        if (cmd == "append") { std::string old; if (find_vfile(term, fn, old)) { if (!old.empty() && old.back() != '\n') old += "\n"; txt = old + txt; } }
-        say(term, vwrite(term, fn, txt) ? "ok" : cmd + ": failed"); return true;
+    if (cmd == "mkdir") {
+        if (A.empty()) { say(term, "usage: mkdir <dir>"); return true; }
+        for (auto& a : A) { if (a == "-p") continue; std::string p = resolve(a); auto v = collect(term);
+            if (find_ent(v, p)) { say(term, "mkdir: " + a + ": exists as file"); continue; } if (is_dir(v, p)) { say(term, "mkdir: " + a + ": exists"); continue; }
+            if (!vwrite(term, p + "/.keep", "", true)) say(term, "mkdir: failed"); }
+        return true;
     }
-    if (cmd != "python" && cmd != "py" && cmd != "python3") return false;
-    LOG("cmd: %s", line.c_str());
-    if (!py_init()) { say(term, "python: runtime failed to start. See " + g_files + "/pymod.log"); return true; }
-    std::string code, name; std::vector<std::string> av;
-    std::string r2 = rest; while (!r2.empty() && r2[0] == ' ') r2.erase(0, 1);
-    if (r2.empty()) { say(term, "usage: python <file.py> [args]   |   python -c \"code\""); return true; }
-    if (r2.compare(0, 2, "-c") == 0) { code = r2.substr(2); while (!code.empty() && code[0] == ' ') code.erase(0, 1);
+    if (cmd == "rmdir") {
+        if (A.empty()) { say(term, "usage: rmdir <dir>"); return true; }
+        std::string p = resolve(A[0]); auto v = collect(term); if (!is_dir(v, p) || p.empty()) { say(term, "rmdir: " + A[0] + ": no such directory"); return true; }
+        for (auto& e : v) if (under(e.path, p) && base(e.path) != ".keep") { say(term, "rmdir: " + A[0] + ": not empty (use rm -r)"); return true; }
+        for (auto& e : v) if (under(e.path, p)) list_remove(e.st, e.file);
+        if (lower(g_cwd) == lower(p) || under(g_cwd, p)) g_cwd = dirname_(p);
+        return true;
+    }
+    if (cmd == "rm") {
+        bool rec = false, force = false; std::vector<std::string> T; for (auto& a : A) { if (a == "-r" || a == "-rf" || a == "-R") { rec = true; if (a == "-rf") force = true; } else if (a == "-f") force = true; else T.push_back(a); }
+        if (T.empty()) { say(term, "usage: rm [-r] [-f] <path>"); return true; }
+        for (auto& a : T) {
+            std::string p = resolve(a); auto v = collect(term);
+            if (p.empty()) { say(term, "rm: refusing to remove /"); continue; }
+            if (!force && (lower(p) == "system" || under(p, "System") || under(p, "system"))) { say(term, "rm: " + a + ": system path, use -f to force"); continue; }
+            Ent* e = find_ent(v, p);
+            if (e) { list_remove(e->st, e->file); continue; }
+            if (is_dir(v, p)) { if (!rec) { say(term, "rm: " + a + ": is a directory (use -r)"); continue; }
+                for (auto& x : v) if (under(x.path, p)) list_remove(x.st, x.file);
+                if (lower(g_cwd) == lower(p) || under(g_cwd, p)) g_cwd = dirname_(p); continue; }
+            say(term, "rm: " + a + ": no such file or directory");
+        }
+        return true;
+    }
+    if (cmd == "cp" || cmd == "mv") {
+        bool rec = false; std::vector<std::string> T; for (auto& a : A) { if (a == "-r" || a == "-R") rec = true; else T.push_back(a); }
+        if (T.size() < 2) { say(term, "usage: " + cmd + " [-r] <src> <dst>"); return true; }
+        std::string src = resolve(T[0]), dst = resolve(T[1]); auto v = collect(term);
+        if (src.empty()) { say(term, cmd + ": bad source"); return true; }
+        Ent* se = find_ent(v, src); bool sdir = !se && is_dir(v, src);
+        if (!se && !sdir) { say(term, cmd + ": " + T[0] + ": no such file or directory"); return true; }
+        if (is_dir(v, dst)) dst = dst.empty() ? base(src) : dst + "/" + base(src);
+        if (sdir && under(dst, src)) { say(term, cmd + ": cannot copy a directory into itself"); return true; }
+        if (sdir && cmd == "cp" && !rec) { say(term, "cp: " + T[0] + ": is a directory (use -r)"); return true; }
+        if (se) {
+            if (cmd == "mv") { *(void**)((char*)se->file + OFF_File_path) = il2cpp_string_new_(dst.c_str()); }
+            else if (!vwrite(term, dst, vread(se->file))) say(term, "cp: failed");
+        } else {
+            for (auto& e : v) if (under(e.path, src)) { std::string np = dst + e.path.substr(src.size());
+                if (cmd == "mv") *(void**)((char*)e.file + OFF_File_path) = il2cpp_string_new_(np.c_str());
+                else vwrite(term, np, vread(e.file), e.hidden); }
+        }
+        return true;
+    }
+    if (cmd == "echo" || cmd == "write" || cmd == "append") {
+        std::string fn, txt; bool app = (cmd == "append");
+        if (cmd == "echo") {
+            size_t gg = rest.rfind(">>"), g1 = rest.rfind('>');
+            if (g1 == std::string::npos) { say_lines(term, unescape(rest)); return true; }
+            if (gg != std::string::npos && gg + 1 == g1) { app = true; txt = rest.substr(0, gg); fn = rest.substr(g1 + 1); } else { txt = rest.substr(0, g1); fn = rest.substr(g1 + 1); }
+            while (!txt.empty() && txt.back() == ' ') txt.pop_back();
+            while (!fn.empty() && fn[0] == ' ') fn.erase(0, 1); while (!fn.empty() && fn.back() == ' ') fn.pop_back();
+            if (txt.size() > 1 && (txt[0] == '"' || txt[0] == '\'') && txt.back() == txt[0]) txt = txt.substr(1, txt.size() - 2);
+            txt = unescape(txt);
+        } else {
+            size_t q = rest.find(' '); fn = rest.substr(0, q); txt = q == std::string::npos ? "" : unescape(rest.substr(q + 1));
+        }
+        if (fn.empty()) { say(term, "usage: echo <txt> > <file>  |  write <file> <txt>  |  append <file> <txt>"); return true; }
+        std::string p = resolve(fn); auto v = collect(term);
+        if (is_dir(v, p)) { say(term, cmd + ": " + fn + ": is a directory"); return true; }
+        if (app) { Ent* e = find_ent(v, p); if (e) { std::string old = vread(e->file); if (!old.empty() && old.back() != '\n') old += "\n"; txt = old + txt; } }
+        if (!vwrite(term, p, txt)) say(term, cmd + ": failed");
+        return true;
+    }
+
+    // ---- python ----
+    if (!py_init()) { say(term, "python: runtime failed to start. Type pylog"); return true; }
+    std::string code; std::vector<std::string> av;
+    if (rest.empty()) { say(term, "usage: python <file.py> [args]   |   python -c \"code\""); return true; }
+    if (rest.compare(0, 2, "-c") == 0) { code = rest.substr(2); while (!code.empty() && code[0] == ' ') code.erase(0, 1);
         if (code.size() > 1 && (code[0] == '"' || code[0] == '\'') && code.back() == code[0]) code = code.substr(1, code.size() - 2);
         av = { "-c" }; }
     else {
-        av = split_ws(r2); name = av[0];
+        av = A; std::string name = av[0];
         if (!find_vfile(term, name, code)) {
             FILE* f = fopen(name.c_str(), "rb");
             if (!f) { say(term, "python: can't open file '" + name + "'"); return true; }
@@ -312,18 +441,20 @@ static bool handle(void* term, const std::string& line) {
     }
     std::string out = py_exec(av, code);
     if (out.size() > 20000) out = out.substr(0, 20000) + "\n...(truncated)";
-    size_t p = 0; while (p <= out.size()) { size_t e = out.find('\n', p); if (e == std::string::npos) { if (p < out.size()) say(term, out.substr(p)); break; } say(term, out.substr(p, e - p)); p = e + 1; }
+    say_lines(term, out);
     return true;
 }
 
 static void* my_Run(void* self, void* cmd, void* mi) {
-    std::string c = s2u8(cmd);
+    std::string c = s2u8(cmd); g_override.clear();
     if (handle(self, c)) cmd = il2cpp_string_new_("");
+    else if (!g_override.empty()) cmd = il2cpp_string_new_(g_override.c_str());
     return orig_Run(self, cmd, mi);
 }
 static void* my_RunCommand(void* self, void* cmd, void* mi) {
-    std::string c = s2u8(cmd);
+    std::string c = s2u8(cmd); g_override.clear();
     if (handle(self, c)) cmd = il2cpp_string_new_("");
+    else if (!g_override.empty()) cmd = il2cpp_string_new_(g_override.c_str());
     return orig_RunCommand(self, cmd, mi);
 }
 
